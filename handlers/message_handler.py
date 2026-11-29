@@ -173,8 +173,7 @@ from modules.web_search import can_search, search_web
 from modules.jorat_haghighat import get_jorat, get_haghighat
 from modules.font_converter import make_fonts
 from modules.admin_storage import add_admin, remove_admin, is_admin, load_admins
-from modules.banned_storage import add_banned, load_banned, save_banned, is_banned
-from modules.removed_users_reset import reset_system_removed_users
+from modules.banned_storage import add_banned, is_banned
 from modules.group_storage import set_group_owner, get_group_owner, remove_group_owner
 from modules.group_storage import update_group_title
 from modules.owner_greetings import registered_owner_greeting_response
@@ -4523,7 +4522,7 @@ _INTERNAL_EXACT_COMMANDS = frozenset({
     "دانستنی", "تیکه کلام", "تیکه‌کلام", "حافظه من", "حذف اسم", "حذف حافظه", "قوانین",
     "ثبت قوانین", "حذف قوانین", "ثبت اصل", "اصلم", "موجودی", "فروشگاه",
     "انتقال سکه", "سکوت", "رفع سکوت", "آزاد", "اخطار", "اخراج", "بن",
-    "سنجاق", "پیام سنجاق", "پاک", "پاک کامل", "ریست آمار", "ریست اخراجی ها",
+    "سنجاق", "پیام سنجاق", "پاک", "پاک کامل", "ریست آمار", "ریست اخراجی ها", "برسی اخراجی ها", "بررسی اخراجی ها",
     "سطح گروه", "سابقه ها", "سابقه‌ها", "راهنمای امتیاز", "امتیاز من",
     "رتبه ها", "رتبه‌ها", "فعال سازی", "فعال", "غیر فعال",
     "لغو کلمات ممنوعه", "فعال کلمات ممنوعه", "پاکسازی خودکار",
@@ -4851,6 +4850,19 @@ async def handle_new_message(bot, event):
 
         # اطلاعات پیام
         message_text = getattr(event.message, "message", "") or ""
+        # O(1), group-scoped guard: during a long server cleanup, drop every
+        # command in THIS group (including owner commands and game commands).
+        # Ordinary messages still reach moderation; other groups stay live.
+        if chat_id is not None and not getattr(event, "is_private", False):
+            from modules.server_removed_test import locked as _removed_locked
+            if _removed_locked(chat_id):
+                from modules import group_dispatch as _removed_dispatch
+                if (_removed_dispatch.classify_priority(message_text, event)[0]
+                        != _removed_dispatch.PRIORITY_NORMAL):
+                    return
+                if _is_known_internal_command(normalize_command(message_text), chat_id,
+                                              getattr(event, "sender_id", None)):
+                    return
         _debug_log(bot,
             "MESSAGE HANDLER ENTER "
             f"chat_id={getattr(event, 'chat_id', None)} "
@@ -9673,26 +9685,26 @@ async def handle_new_message(bot, event):
             or getattr(sender, "first_name", "Unknown")
         )
 
-        if clean_text == "ریست اخراجی ها":
+        if clean_text in ("برسی اخراجی ها", "بررسی اخراجی ها", "ریست اخراجی ها"):
             if str(user_id) != str(get_group_owner(chat_id)) and not is_global_owner(user_id):
                 await _owner_permission_denied_reply(bot, event, chat_id)
                 return
-
-            banned_data = load_banned()
-            group_key = str(chat_id)
-            removed_count, remaining_entries = await reset_system_removed_users(
-                bot.client,
-                chat_id,
-                banned_data.get(group_key, []),
-                bot.logger,
-                resolved_chat=chat,
-            )
-            if remaining_entries:
-                banned_data[group_key] = remaining_entries
-            else:
-                banned_data.pop(group_key, None)
-            save_banned(banned_data)
-            await event.reply(f"🔗[ {removed_count} کاربران اخراج شده ] از لیست خارج شد")
+            from modules import server_removed_test as _removed
+            if clean_text != "ریست اخراجی ها":
+                try:
+                    _peer, snapshot = await _removed.fetch_removed(
+                        bot.client, chat_id, resolved_chat=chat)
+                    text, entities = _removed.count_text(snapshot)
+                    await event.reply(text, formatting_entities=entities)
+                except Exception as exc:
+                    bot.logger.log_error(f"SERVER REMOVED COUNT FAILED {chat_id}: {exc!r}")
+                    await event.reply("توسط سرور انجام نشد")
+                return
+            try:
+                await _removed.start_cleanup(bot, event, chat_id, resolved_chat=chat)
+            except Exception as exc:
+                bot.logger.log_error(f"SERVER REMOVED START FAILED {chat_id}: {exc!r}")
+                await event.reply("توسط سرور انجام نشد")
             return
 
         if clean_text == "لیست ادمین":
