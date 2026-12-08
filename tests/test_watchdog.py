@@ -137,13 +137,14 @@ class WatchdogTests(unittest.TestCase):
         ):
             self.assertTrue(watchdog._stop_active_watchdog(999999999, 0.01))
 
-    def test_clean_flock_close_removes_its_record(self):
+    def test_clean_flock_close_preserves_stable_inode_and_releases_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             lock_file = Path(directory) / "watchdog.lock"
             instance = watchdog.SingleInstance(lock_file)
             instance.acquire()
             instance.close()
-            self.assertFalse(lock_file.exists())
+            self.assertTrue(lock_file.exists())
+            self.assertEqual(watchdog.SingleInstance.status(lock_file)["state"], "stale")
 
     def test_android_unsupported_flock_uses_stale_aware_pid_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
