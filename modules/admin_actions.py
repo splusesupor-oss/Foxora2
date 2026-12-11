@@ -2,6 +2,7 @@
 اقدامات مدیریتی - حذف، سایلنت، بن
 """
 import asyncio
+import inspect
 import re
 from modules.group_stats import add_deleted
 from modules.group_id import normalize_group_id
@@ -78,6 +79,17 @@ class AdminActions:
         self.bot_account_id = bot_account_id
         self.circuit_breaker = circuit_breaker or PermissionCircuitBreaker.get_default(self.logger)
         self.entity_cache = TtlCache(default_ttl=300.0, max_size=3000)
+
+    async def _edit_permissions(self, *args, **kwargs):
+        method = self.client.edit_permissions
+        if "embed_links" in kwargs:
+            try:
+                params = inspect.signature(method).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "embed_link_previews" in params and "embed_links" not in params:
+                kwargs["embed_link_previews"] = kwargs.pop("embed_links")
+        return await method(*args, **kwargs)
 
     def bind_runtime_context(self, *, peer_cache=None, bot_account_id=None):
         if peer_cache is not None:
@@ -300,7 +312,7 @@ class AdminActions:
                 ))
             else:
                 # Basic chat or high-level client wrapper
-                await self.client.edit_permissions(
+                await self._edit_permissions(
                     chat_peer,
                     user_peer,
                     send_messages=False,
@@ -405,7 +417,7 @@ class AdminActions:
                     )
                 )
             else:
-                await self.client.edit_permissions(
+                await self._edit_permissions(
                     chat_peer,
                     user_peer,
                     send_messages=True,
@@ -525,7 +537,7 @@ class AdminActions:
 
             # A permanent ban remains one EditBannedRequest. Passing resolved
             # peers prevents edit_permissions from re-resolving short IDs.
-            await self.client.edit_permissions(
+            await self._edit_permissions(
                 chat_peer,
                 user_peer,
                 until_date=None,

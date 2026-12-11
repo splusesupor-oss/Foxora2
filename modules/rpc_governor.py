@@ -6,15 +6,17 @@ connection-wide budget dozens of independent chats can still create a large
 ``_pending_state`` at once.  ``RpcGovernor`` applies backpressure immediately
 before the active low-level ``client._call`` and never drops a request/result.
 
-The governor deliberately sits *outside* the existing 60-second RPC timeout:
+The governor deliberately sits *outside* the per-request RPC timeout:
 time spent waiting for admission is reported separately and does not consume
-network response time.  A permit is released by the caller's ``finally`` on
+network response time. A permit is released by the caller's ``finally`` on
 success, error, timeout or cancellation.  Retry/FloodWait sleeps performed by
 our queues happen after ``_call`` has returned/raised and therefore hold no
 permit.
 """
 
 import asyncio
+import contextvars
+from contextlib import contextmanager
 import os
 import time
 from collections import defaultdict, deque
@@ -28,6 +30,28 @@ except ImportError:  # pragma: no cover - standalone compatibility
             return str(int(value))
         except Exception:
             return str(value)
+
+
+_INTERACTIVE_ADMIN = contextvars.ContextVar("interactive_admin_rpc", default=False)
+_INTERACTIVE_READS = frozenset({
+    "GetFullChannelRequest", "GetFullChatRequest", "GetChannelsRequest",
+    "GetChatsRequest", "GetExportedChatInvitesRequest", "GetFileRequest",
+    "SaveFilePartRequest", "SaveBigFilePartRequest",
+})
+
+
+@contextmanager
+def interactive_admin():
+    """Use only after validating this group's owner; never for background scans."""
+    token = _INTERACTIVE_ADMIN.set(True)
+    try:
+        yield
+    finally:
+        _INTERACTIVE_ADMIN.reset(token)
+
+
+def clear_interactive_admin():
+    _INTERACTIVE_ADMIN.set(False)
 
 
 P0_CRITICAL = 0
@@ -44,6 +68,14 @@ _PRIORITY_LABELS = {
 
 # Native role checks and synchronization requests must remain responsive.
 _CRITICAL_REQUESTS = frozenset({
+    "EditChatAboutRequest",
+    "EditTitleRequest",
+    "EditChatTitleRequest",
+    "EditPhotoRequest",
+    "EditChatPhotoRequest",
+    "ToggleParticipantsHiddenRequest",
+    "SetChatAvailableReactionsRequest",
+    "ExportChatInviteRequest",
     "EditBannedRequest",
     "EditAdminRequest",
     "EditChatDefaultBannedRightsRequest",
@@ -91,6 +123,10 @@ _HEAVY_REQUESTS = frozenset({
 # مستقل تا با خواندن‌های سنگینِ تاریخچه/کانال سهمیهٔ مشترک نداشته باشد
 # (لاگ: ۱۳ فراخوانیِ GetParticipants با bucket=heavy که باکت را اشباع کرد).
 _POLL_REQUESTS = frozenset({"GetParticipantsRequest"})
+# Username resolution can touch the network and is particularly prone to
+# hanging when a username is stale/unreachable. Keep it in its own lane so a
+# stuck ResolveUsernameRequest cannot head-block a different P3 bucket.
+_RESOLVE_REQUESTS = frozenset({"ResolveUsernameRequest"})
 
 
 @dataclass(frozen=True)
@@ -111,6 +147,7 @@ class _Waiter:
     enqueued_at: float
     sequence: int
     admitted: bool = False
+    owner_task: object = None
 
 
 @dataclass
@@ -122,6 +159,11 @@ class _Holder:
     acquired_at: float
     sequence: int
     watch: object = None
+    watchdog: object = None
+    owner_task: object = None
+    watchdog_after: float = 0.0
+    watchdog_expired: bool = False
+    permit: object = None
 
 
 KEEPALIVE_REQUESTS = frozenset({
@@ -146,6 +188,10 @@ def is_guard_request(request_name):
 
 class RpcOverloadError(RuntimeError):
     """A disposable low-priority RPC was rejected before it could backlog."""
+
+
+class RpcAdmissionTimeoutError(asyncio.TimeoutError):
+    """An application request expired while waiting for a governor permit."""
 
 
 class RpcPermit:
@@ -338,7 +384,11 @@ def classify_request(request, *, urgent_send=False, critical_context=False,
             request_name="+".join(names[:3]),
             chat_key=_stable_chat_key(_request_chat(request)),
         )
-    if name_set.intersection(_CRITICAL_REQUESTS):
+    interactive = _INTERACTIVE_ADMIN.get() and channel != "notice"
+    urgent_send = urgent_send or interactive
+    if interactive and name_set.intersection(_INTERACTIVE_READS):
+        priority, bucket = P0_CRITICAL, "critical"
+    elif name_set.intersection(_CRITICAL_REQUESTS):
         priority, bucket = P0_CRITICAL, "critical"
     elif name_set.intersection(_DELETE_REQUESTS):
         # Even a manual/admin delete stays P1. Queue workers inherit the
@@ -360,8 +410,13 @@ def classify_request(request, *, urgent_send=False, critical_context=False,
         else:
             priority = P2_SEND
             bucket = "notice" if channel == "notice" else "send"
+    # Name lookup has its own bounded lane and timeout: it should not occupy
+    # the generic heavy-read slot or block another request in the same class.
+    elif name_set.intersection(_RESOLVE_REQUESTS):
+        priority, bucket = P3_HEAVY, "resolve"
     # فهرستِ اعضا (polling) لِینِ جدا با سقفِ جدا دارد؛ پایین‌ترین اولویت است
-    # و هنگامِ بودنِ delete/notice/send در صف، شروع نمی‌شود.
+    # و هنگامِ بودنِ delete/notice/send در صف، شروع نمی‌شود (پایین‌تر:
+    # ``_urgent_waiting``).
     elif name_set.intersection(_POLL_REQUESTS):
         priority, bucket = P3_HEAVY, "poll"
     # Reads are never promoted by a command's dispatch context.  A native
@@ -403,7 +458,13 @@ class RpcGovernor:
         heavy_limit=None,
         notice_limit=None,
         poll_limit=None,
+        resolve_limit=1,
         critical_reserve=0,
+        resolve_timeout_seconds=8.0,
+        queue_timeout_seconds=30.0,
+        read_watchdog_seconds=25.0,
+        watchdog_timeout_seconds=90.0,
+        watchdog_grace_seconds=0.25,
         enabled=True,
         shadow=False,
         logger=None,
@@ -438,15 +499,28 @@ class RpcGovernor:
             "poll": max(1, int(poll_limit if poll_limit is not None else 1)),
             "send": max(1, int(send_limit)),
             "heavy": max(1, int(heavy_limit)),
+            "resolve": max(1, int(resolve_limit)),
             "notice": max(1, int(notice_limit or 1)),
             "other": 1,
         }
         # Optional extra slot usable ONLY by P0 moderation/connection RPCs.
-        # The constructor default stays 0 (bit-for-bit for direct use/tests);
-        # ``from_environment`` now defaults it to 1 for busy deployments so a
-        # slow send never makes EditBanned wait for a permit. Override with
-        # BOT_RPC_CRITICAL_RESERVE=0 to restore the historical peak.
+        # Direct construction defaults to 0; from_environment defaults to 1
+        # so a slow send/read wave cannot make EditBanned wait for a permit.
         self.critical_reserve = max(0, int(critical_reserve))
+        self.queue_timeout_seconds = max(0.01, min(300.0, float(queue_timeout_seconds)))
+        self.read_watchdog_seconds = max(0.01, min(300.0, float(read_watchdog_seconds)))
+        # Resolve requests get both a short queue-admission deadline and a
+        # short hold watchdog. The ordinary watchdog is a last-resort safety
+        # net for RPCs whose normal connection timeout was not installed.
+        self.resolve_timeout_seconds = max(
+            0.0, min(60.0, float(resolve_timeout_seconds))
+        )
+        self.watchdog_timeout_seconds = max(
+            0.0, min(600.0, float(watchdog_timeout_seconds))
+        )
+        self.watchdog_grace_seconds = max(
+            0.0, min(5.0, float(watchdog_grace_seconds))
+        )
         if isolated_default:
             # Send and delete each have their own cap. They share the
             # connection budget, not one mutex.
@@ -505,22 +579,17 @@ class RpcGovernor:
             "released": 0,
             "waited": 0,
             "cancelled_waiters": 0,
+            "expired_waiters": 0,
+            "watchdog_cancelled": 0,
+            "watchdog_forced_releases": 0,
             "shadow_would_wait": 0,
         }
 
     @classmethod
     def from_environment(cls, logger=None):
-        """Build fixed limits after the project's .env is loaded.
-
-        پیش‌فرض‌های «استقرارِ شلوغ» (گروه‌های بزرگ/پرحجم):
-          • ``BOT_RPC_TOTAL_LIMIT=3``  → توانِ ~۵۰٪ بیشتر روی اتصالِ سالم.
-          • ``BOT_RPC_CRITICAL_RESERVE=1`` → یک اسلاتِ **اختصاصیِ P0** (بن/سکوت/
-            EditBanned/اتصال) که هیچ ارسالِ کندی نمی‌تواند آن را اشغال کند، پس
-            «کارِ حیاتی پشتِ ارسال نمی‌ماند».
-        اگر سروش FloodWait داد، همان ``BOT_RPC_TOTAL_LIMIT=2`` در فایلِ ``.env``
-        فوراً رفتارِ محافظه‌کارِ قبلی را برمی‌گرداند (flood-guard و adaptive
-        هم به‌طور خودکار delete را به ۱ و express را موقتاً می‌بندند).
-        """
+        """Build conservative fixed limits after the project's .env is loaded."""
+        # Three normal slots let one slow resolve, one user-facing send and
+        # one delete coexist. P0 gets its own small reserve below.
         total_limit = min(3, max(2, _env_int("BOT_RPC_TOTAL_LIMIT", 3)))
         # BOT_RPC_DELETE_LIMIT=auto → سقف ۲ برای bucket=delete، ولی «مشروط»:
         # به‌محضِ دیدن یک FloodWait روی همین باکت، تا پایانِ cooldown به ۱
@@ -558,7 +627,23 @@ class RpcGovernor:
             notice_limit=min(2, max(1, _env_int("BOT_RPC_NOTICE_LIMIT", 1))),
             # سقفِ مستقلِ لِینِ GetParticipants (جدا از heavy و total).
             poll_limit=min(2, max(1, _env_int("BOT_RPC_POLL_LIMIT", 1))),
+            resolve_limit=min(2, max(1, _env_int("BOT_RPC_RESOLVE_LIMIT", 1))),
+            # Reserve one extra slot for moderation/connection-critical work;
+            # a stuck lookup or send wave must never starve a ban/sync RPC.
             critical_reserve=_env_int("BOT_RPC_CRITICAL_RESERVE", 1, 0, 2),
+            queue_timeout_seconds=_env_float("BOT_RPC_QUEUE_TIMEOUT_S", 30.0, 0.01),
+            read_watchdog_seconds=_env_float(
+                "BOT_RPC_READ_WATCHDOG_S",
+                _env_float("BOT_RPC_READ_TIMEOUT_S", 20.0) + 5.0, 0.01),
+            resolve_timeout_seconds=min(
+                60.0, _env_float("BOT_RPC_RESOLVE_TIMEOUT_S", 8.0)
+            ),
+            watchdog_timeout_seconds=min(
+                600.0, _env_float("BOT_RPC_GOVERNOR_WATCHDOG_S", 90.0)
+            ),
+            watchdog_grace_seconds=min(
+                5.0, _env_float("BOT_RPC_GOVERNOR_WATCHDOG_GRACE_S", 0.25)
+            ),
             max_send_waiters=max(8, _env_int("BOT_RPC_MAX_SEND_WAITERS", 32)),
             # فاصلهٔ اختیاری بین شروع RPCها؛ knob محفوظ Foxora
             # (RPC_MIN_INTERVAL_SECONDS، پیش‌فرض off تا رفتار B2 حفظ شود).
@@ -680,10 +765,10 @@ class RpcGovernor:
         """True when a higher-priority waiter is queued (even if capped).
 
         🎯 دلیلِ تغییر (لاگ 22:54:08.716): قبلاً فقط P0/P1 باعثِ yield می‌شد،
-        پس یک ``GetParticipantsRequest`` در حالِ اجرا اجازه می‌داد خواندن‌های
-        سنگینِ بعدی هم شروع شوند و ``notice``/``delete`` ۵۰۰ms در صف بمانند.
-        حالا صفِ send/notice هم باعثِ yield می‌شود؛ با
-        ``BOT_RPC_HEAVY_YIELD_P2=0`` قابلِ برگشت است.
+        پس یک ``GetParticipantsRequest`` (P3/heavy) در حالِ اجرا اجازه می‌داد
+        که خواندن‌های سنگینِ بعدی هم پشتِ‌سرِهم شروع شوند و ``notice``/``delete``
+        (P2/P1) ۵۰۰ms در صف بمانند. حالا صفِ send/notice هم باعثِ yield
+        می‌شود؛ با ``BOT_RPC_HEAVY_YIELD_P2=0`` قابلِ برگشت است.
         """
         priorities = [P0_CRITICAL, P1_DELETE]
         if include_p2 and _env_bool("BOT_RPC_HEAVY_YIELD_P2", True):
@@ -695,6 +780,28 @@ class RpcGovernor:
                     if not waiter.future.done():
                         return True
         return False
+
+    def _queue_timeout_for(self, admission):
+        """Bound admission separately from network time; preserve update catch-up."""
+        if (admission.bucket == "resolve"
+                and self.resolve_timeout_seconds > 0.0):
+            return self.resolve_timeout_seconds
+        if admission.request_name in {"GetDifferenceRequest", "GetChannelDifferenceRequest"}:
+            return None
+        return self.queue_timeout_seconds
+
+    def _hold_timeout_for(self, bucket):
+        """Return a fallback cancellation deadline for an admitted RPC."""
+        if bucket == "resolve":
+            if self.resolve_timeout_seconds <= 0.0:
+                return 0.0
+            # Normally connection_guard raises at exactly resolve_timeout;
+            # this slightly-later timer is a fallback if that wrapper was not
+            # installed or the library swallowed its timeout.
+            return self.resolve_timeout_seconds + self.watchdog_grace_seconds
+        if bucket in {"heavy", "poll"} and self.watchdog_timeout_seconds > 0:
+            return min(self.watchdog_timeout_seconds, self.read_watchdog_seconds)
+        return self.watchdog_timeout_seconds
 
     def _eligible(self, priority, bucket, request_name=None):
         guard = bucket == "heavy" and is_guard_request(request_name)
@@ -744,22 +851,30 @@ class RpcGovernor:
                 active = self._active_by_bucket[bucket]
             if active >= cap:
                 return False
+        # Long reads/lookups are accounted as noncritical for background
+        # backpressure, but do not consume the admission budget reserved for a
+        # user-facing send or delete. Keep the configured total_limit as the
+        # final hard ceiling (P0 has its own reserve).
         read_active = (
             int(self._active_by_bucket.get("heavy") or 0)
             + int(self._active_by_bucket.get("poll") or 0)
+            + int(self._active_by_bucket.get("resolve") or 0)
         )
+        # All background read buckets together leave one normal slot free.
+        # Merely giving sends queue priority cannot help if every slot is held.
+        if priority >= P3_HEAVY and read_active >= max(1, self.total_limit - 1):
+            return False
+        nonread_occupied = max(0, self._active_noncritical - read_active)
+        # Preserve Foxora2's configured send/delete noncritical ceiling.
         if priority <= P1_DELETE:
-            # Heavy/poll occupancy must not stall delete/antispam. Send+delete
-            # still share noncritical_limit; total_limit and class caps stay.
-            occupied = max(0, self._active_noncritical - read_active)
-            return occupied < self.noncritical_limit + (
-                self.adaptive_extra if express else 0
+            return nonread_occupied < (
+                self.noncritical_limit + (self.adaptive_extra if express else 0)
             )
-        # 🎯 readهای سنگین (heavy/poll) نباید سهمِ notice/other را بخورند.
-        # قبلاً این شرط با ``_active_noncritical`` خام سنجیده می‌شد، پس یک
-        # GetParticipantsِ در جریان + یک delete همهٔ سهم را پر می‌کرد و
+        # 🎯 readهای سنگین (heavy/poll/resolve) نباید سهمِ send/notice/other را
+        # بخورند. قبلاً همین شرط با ``_active_noncritical`` خام سنجیده می‌شد،
+        # پس یک GetParticipantsِ در جریان + یک delete، همهٔ سهم را پر می‌کرد و
         # ``notice`` ~۵۰۳ms در صف می‌ماند (GOVERNOR HOLD SLOW bucket=notice).
-        if max(0, self._active_noncritical - read_active) >= (
+        if nonread_occupied >= (
             self.noncritical_limit + (self.adaptive_extra if express else 0)
         ):
             return False
@@ -771,7 +886,10 @@ class RpcGovernor:
             return False
         return True
 
-    def _increment_active(self, priority, bucket, *, request_name="?", chat_key="?", sequence=0):
+    def _increment_active(
+        self, priority, bucket, *, request_name="?", chat_key="?", sequence=0,
+        owner_task=None, watchdog_after=0.0,
+    ):
         self._active_total += 1
         if priority != P0_CRITICAL:
             self._active_noncritical += 1
@@ -784,15 +902,24 @@ class RpcGovernor:
             priority=int(priority),
             acquired_at=time.perf_counter(),
             sequence=int(sequence or 0),
+            owner_task=owner_task,
+            watchdog_after=max(0.0, float(watchdog_after or 0.0)),
         )
         self._holders.append(holder)
-        if self.logger is not None and self.enabled and not self.shadow:
+        if self.enabled and not self.shadow:
             try:
-                holder.watch = asyncio.get_running_loop().create_task(
-                    self._emit_hold_if_slow(holder)
-                )
+                loop = asyncio.get_running_loop()
+                if self.logger is not None:
+                    holder.watch = loop.create_task(
+                        self._emit_hold_if_slow(holder)
+                    )
+                if holder.watchdog_after > 0.0:
+                    holder.watchdog = loop.create_task(
+                        self._watch_stuck_holder(holder)
+                    )
             except RuntimeError:
                 holder.watch = None
+                holder.watchdog = None
         return holder
 
     def format_holders(self, now=None):
@@ -803,14 +930,15 @@ class RpcGovernor:
             parts.append(
                 f"{holder.bucket}:{holder.request_name}"
                 f":chat={holder.chat_key}:held_ms={held_ms:.0f}"
+                f":watchdog_s={holder.watchdog_after:g}"
             )
         return parts
 
     def culprit_for(self, holder=None):
         """کندترین holderِ **دیگر** — چه چیزی صف/سِندر را گرفته است؟
 
-        🎯 در لاگ، ``reason=rpc_in_flight`` می‌گفت «یک RPC در جریان است» ولی
-        نمی‌گفت کدام؛ با ``culprit=`` معلوم می‌شود مثلاً
+        🎯 دلیلِ افزودن: در لاگ، ``reason=rpc_in_flight`` می‌گفت «یک RPC در
+        جریان است» ولی نمی‌گفت کدام. با ``culprit=`` معلوم می‌شود مثلاً
         ``heavy:GetParticipantsRequest:chat=…:held_ms=612`` باعثِ ۵۰۳ms
         ماندنِ ``notice``/``delete`` بوده است.
         """
@@ -832,7 +960,7 @@ class RpcGovernor:
 
     def format_active_by_bucket(self):
         buckets = {"critical": 0, "delete": 0, "urgent_send": 0, "send": 0, "heavy": 0,
-                   "poll": 0, "notice": 0, "other": 0}
+                   "poll": 0, "resolve": 0, "notice": 0, "other": 0}
         buckets.update(dict(self._active_by_bucket))
         return ",".join(f"{name}:{int(count)}" for name, count in buckets.items() if count)
 
@@ -852,10 +980,10 @@ class RpcGovernor:
             self._burst_max_waiting = max(self._burst_max_waiting, self._waiting)
 
     def _pop_priority(self, priority, preferred_bucket=None, guard_only=False):
-        """Pop an eligible waiter, round-robin between chats of a class.
+        """Pop an eligible waiter round-robin across chats and buckets.
 
-        ``preferred_bucket`` may pass a P1 command reply ahead of deletion in
-        the same class. It never reorders replies relative to other replies.
+        A preferred bucket can pass a P1 command reply ahead of delete work;
+        FIFO is still preserved among replies in each chat.
         """
         rounds = self._chat_rounds[priority]
         groups = self._queues[priority]
@@ -865,37 +993,35 @@ class RpcGovernor:
             group = groups.get(chat_key)
             if group is None:
                 continue
-            for stale in list(group):
-                if stale.future.done():
-                    group.remove(stale)
-                    self._waiting = max(0, self._waiting - 1)
+            live = [waiter for waiter in group if not waiter.future.done()]
+            removed = len(group) - len(live)
+            if removed:
+                group.clear()
+                group.extend(live)
+                self._waiting = max(0, self._waiting - removed)
             if not group:
                 groups.pop(chat_key, None)
                 continue
-            waiter = None
-            if guard_only:
-                waiter = next(
-                    (item for item in group
-                     if item.bucket == "heavy"
-                     and is_guard_request(item.request_name)),
-                    None,
-                )
-            elif preferred_bucket is None:
-                waiter = group[0]
-            else:
-                waiter = next(
-                    (item for item in group if item.bucket == preferred_bucket),
-                    None,
-                )
-            if waiter is None:
+
+            eligible_index = None
+            for index, waiter in enumerate(group):
+                if guard_only and not (
+                    waiter.bucket == "heavy"
+                    and is_guard_request(waiter.request_name)
+                ):
+                    continue
+                if (preferred_bucket is None or waiter.bucket == preferred_bucket) and \
+                        self._eligible(
+                            waiter.priority, waiter.bucket, waiter.request_name
+                        ):
+                    eligible_index = index
+                    break
+            if eligible_index is None:
                 rounds.append(chat_key)
                 continue
-            if not self._eligible(
-                waiter.priority, waiter.bucket, waiter.request_name
-            ):
-                rounds.append(chat_key)
-                continue
-            group.remove(waiter)
+
+            waiter = group[eligible_index]
+            del group[eligible_index]
             self._waiting = max(0, self._waiting - 1)
             if group:
                 rounds.append(chat_key)
@@ -909,10 +1035,6 @@ class RpcGovernor:
         waiter = self._pop_priority(P0_CRITICAL)
         if waiter is not None:
             return waiter
-
-        # Permit at most three consecutive urgent text replies before serving
-        # a waiting delete. This preserves responsiveness without starving the
-        # independent delete lane under sustained command traffic.
         if self._urgent_send_streak < 3:
             waiter = self._pop_priority(P1_DELETE, preferred_bucket="urgent_send")
             if waiter is not None:
@@ -961,10 +1083,13 @@ class RpcGovernor:
                     request_name=waiter.request_name,
                     chat_key=waiter.chat_key,
                     sequence=waiter.sequence,
+                    owner_task=waiter.owner_task,
+                    watchdog_after=self._hold_timeout_for(waiter.bucket),
                 )
                 permit = RpcPermit(
                     self, waiter.priority, waiter.bucket, holder=holder
                 )
+                holder.permit = permit
                 waiter.future.set_result(permit)
         finally:
             self._emit_drain_if_cleared(previous_waiting)
@@ -1025,6 +1150,7 @@ class RpcGovernor:
             future=loop.create_future(),
             enqueued_at=time.perf_counter(),
             sequence=self._sequence,
+            owner_task=asyncio.current_task(),
         )
         self._enqueue(waiter)
         self._drain()
@@ -1033,8 +1159,44 @@ class RpcGovernor:
             watch = asyncio.create_task(
                 self._emit_blocked_if_waiting(admission, waiter)
             )
+        queue_timeout = self._queue_timeout_for(admission)
         try:
-            permit = await waiter.future
+            if queue_timeout is None:
+                permit = await waiter.future
+            else:
+                # shield keeps wait_for from cancelling the future before we
+                # can account for an admission/timeout race below.
+                permit = await asyncio.wait_for(
+                    asyncio.shield(waiter.future), timeout=queue_timeout
+                )
+        except asyncio.TimeoutError:
+            self.stats["expired_waiters"] += 1
+            if waiter.admitted:
+                # Admission may win on the same event-loop tick as the queue
+                # deadline. Never leak the transferred permit in that race.
+                try:
+                    waiter.future.result().release()
+                except Exception:
+                    pass
+            else:
+                if not waiter.future.done():
+                    waiter.future.cancel()
+                self._drain()
+            if self.logger is not None:
+                try:
+                    self.logger.log_error(
+                        "RPC GOVERNOR QUEUE TIMEOUT "
+                        f"request={admission.request_name} "
+                        f"bucket={admission.bucket} "
+                        f"timeout_s={queue_timeout:g} "
+                        f"chat={admission.chat_key}"
+                    )
+                except Exception:
+                    pass
+            raise RpcAdmissionTimeoutError(
+                f"{admission.request_name} expired waiting for governor admission "
+                f"after {queue_timeout:g}s"
+            ) from None
         except asyncio.CancelledError:
             self.stats["cancelled_waiters"] += 1
             if waiter.admitted:
@@ -1044,7 +1206,8 @@ class RpcGovernor:
                     waiter.future.result().release()
                 except Exception:
                     pass
-            # A cancelled future is lazily removed by the next drain.
+            elif not waiter.future.done():
+                waiter.future.cancel()
             self._drain()
             raise
         finally:
@@ -1073,7 +1236,11 @@ class RpcGovernor:
                     f"active_by_bucket={self.format_active_by_bucket() or '-'} "
                     f"waiting={self._waiting}"
                 )
-        await self._pace_start()
+        try:
+            await self._pace_start()
+        except BaseException:
+            permit.release()
+            raise
         return permit
 
     async def _pace_start(self):
@@ -1094,14 +1261,14 @@ class RpcGovernor:
             wait_for = max(0.0, self._next_start_at - now)
             if wait_for > 0.0:
                 await asyncio.sleep(wait_for)
-            # Reserve the next start only after this call reaches its slot.
-            # A cancelled waiter therefore does not leave an empty time gap.
+            # Reserve only once this caller reaches its slot; cancellation
+            # cannot leave an empty pacing gap for later requests.
             self._next_start_at = time.monotonic() + interval
 
     def format_waiting_by_bucket(self):
         counts = {
             "critical": 0, "delete": 0, "urgent_send": 0, "send": 0, "heavy": 0,
-            "poll": 0, "notice": 0, "other": 0,
+            "poll": 0, "resolve": 0, "notice": 0, "other": 0,
         }
         for groups in self._queues.values():
             for group in groups.values():
@@ -1112,8 +1279,8 @@ class RpcGovernor:
                     counts[bucket] = counts.get(bucket, 0) + 1
         return ",".join(
             f"{name}:{counts[name]}"
-            for name in ("critical", "delete", "send", "heavy", "notice",
-                         "other")
+            for name in ("critical", "delete", "send", "heavy", "resolve",
+                         "notice", "other")
             if counts.get(name)
         )
 
@@ -1141,16 +1308,21 @@ class RpcGovernor:
 
     def _bucket_limit(self, priority, bucket):
         if priority == P0_CRITICAL:
-            return self.total_limit
+            return self.total_limit + self.critical_reserve
         return self.class_limits.get(bucket, self.noncritical_limit)
 
     def _cancel_holder_watch(self, holder):
-        watch = getattr(holder, "watch", None) if holder is not None else None
-        if watch is None:
+        if holder is None:
             return
-        holder.watch = None
-        if not watch.done():
-            watch.cancel()
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        for attribute in ("watch", "watchdog"):
+            task = getattr(holder, attribute, None)
+            setattr(holder, attribute, None)
+            if task is not None and not task.done() and task is not current:
+                task.cancel()
 
     def _emit_drain_if_cleared(self, previous_waiting):
         if self._waiting != 0:
@@ -1206,6 +1378,80 @@ class RpcGovernor:
         except Exception:
             pass
 
+    async def _watch_stuck_holder(self, holder):
+        """Cancel a hung owner task, then release its permit as a last resort.
+
+        Normal RPC timeouts should fire first. This is a safety net for a
+        missing/ineffective network timeout, not a substitute for cancelling
+        the underlying request. Permit.release() is idempotent, so the owner's
+        ``finally`` can still run after the watchdog.
+        """
+        try:
+            deadline = max(0.001, float(holder.watchdog_after or 0.0))
+            await asyncio.sleep(deadline)
+            if holder not in self._holders:
+                return
+
+            held_ms = max(
+                0.0, (time.perf_counter() - holder.acquired_at) * 1000.0
+            )
+            holder.watchdog_expired = True
+            self.stats["watchdog_cancelled"] += 1
+            if self.logger is not None:
+                try:
+                    self.logger.log_error(
+                        "GOVERNOR WATCHDOG TIMEOUT "
+                        f"bucket={holder.bucket} request={holder.request_name} "
+                        f"chat={holder.chat_key} held_ms={held_ms:.1f} "
+                        f"timeout_s={deadline:g} action=cancel_owner_task"
+                    )
+                except Exception:
+                    pass
+
+            owner = holder.owner_task
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if owner is not None and owner is not current and not owner.done():
+                owner.cancel()
+
+            if self.watchdog_grace_seconds > 0.0:
+                await asyncio.sleep(self.watchdog_grace_seconds)
+            if holder not in self._holders:
+                return
+
+            # The owner ignored cancellation or did not execute its finally.
+            # Free the accounting slot exactly once and make the event visible.
+            self.stats["watchdog_forced_releases"] += 1
+            if self.logger is not None:
+                try:
+                    self.logger.log_error(
+                        "GOVERNOR WATCHDOG FORCE RELEASE "
+                        f"bucket={holder.bucket} request={holder.request_name} "
+                        f"chat={holder.chat_key} held_ms="
+                        f"{(time.perf_counter() - holder.acquired_at) * 1000.0:.1f} "
+                        "action=release_permit"
+                    )
+                except Exception:
+                    pass
+            permit = holder.permit
+            if permit is not None:
+                permit.release()
+            else:
+                self._release(holder.priority, holder.bucket, holder=holder)
+        except asyncio.CancelledError:
+            return
+        except Exception as error:
+            if self.logger is not None:
+                try:
+                    self.logger.log_error(
+                        "GOVERNOR WATCHDOG FAILED "
+                        f"request={holder.request_name} error={error!r}"
+                    )
+                except Exception:
+                    pass
+
     async def _emit_blocked_if_waiting(self, admission, waiter):
         try:
             await asyncio.sleep(GOVERNOR_BLOCKED_MS / 1000.0)
@@ -1235,52 +1481,54 @@ class RpcGovernor:
         )
 
     def _release(self, priority, bucket, holder=None):
-        hold_ms = 0.0
-        if holder is not None:
-            hold_ms = max(0.0, (time.perf_counter() - holder.acquired_at) * 1000.0)
-            self._cancel_holder_watch(holder)
-            try:
-                self._holders.remove(holder)
-            except ValueError:
-                holder = None
+        # Release one concrete holder only. Falling back to another permit in
+        # the same bucket after a stale/double release corrupts the counters and
+        # can leave a live request without a slot.
         if holder is None:
-            for item in list(self._holders):
-                if item.priority == priority and item.bucket == bucket:
-                    hold_ms = max(
-                        0.0, (time.perf_counter() - item.acquired_at) * 1000.0
-                    )
-                    self._cancel_holder_watch(item)
-                    self._holders.remove(item)
-                    holder = item
-                    break
-        if self._active_total > 0:
-            self._active_total -= 1
-        if priority != P0_CRITICAL and self._active_noncritical > 0:
-            self._active_noncritical -= 1
+            holder = next((
+                item for item in self._holders
+                if item.priority == priority and item.bucket == bucket
+            ), None)
+        if holder is None or holder not in self._holders:
+            return False
+
+        priority = holder.priority
+        bucket = holder.bucket
+        hold_ms = max(
+            0.0, (time.perf_counter() - holder.acquired_at) * 1000.0
+        )
+        self._cancel_holder_watch(holder)
+        self._holders.remove(holder)
+        self._active_total = max(0, self._active_total - 1)
+        if priority != P0_CRITICAL:
+            self._active_noncritical = max(0, self._active_noncritical - 1)
         if self._active_by_bucket.get(bucket, 0) > 0:
             self._active_by_bucket[bucket] -= 1
         self.stats["released"] += 1
         self._note_latency(hold_ms)
         if hold_ms >= GOVERNOR_BLOCKED_MS and self.logger is not None:
-            name = holder.request_name if holder is not None else "?"
-            ping_age, sender_pending, by_type = self._pending_brief()
-            self.logger.log_info(
-                "GOVERNOR RELEASE "
-                f"request={name} bucket={bucket} "
-                f"hold_ms={hold_ms:.1f} reason=rpc_in_flight "
-                f"culprit={self.culprit_for(holder)} "
-                f"active={self._active_total} waiting={self._waiting} "
-                f"waiting_by_bucket={self.format_waiting_by_bucket() or '-'} "
-                f"sender_pending={sender_pending} ping_age_ms={ping_age:.0f} "
-                f"pending_by_type={by_type}"
-            )
+            try:
+                ping_age, sender_pending, by_type = self._pending_brief()
+                self.logger.log_info(
+                    "GOVERNOR RELEASE "
+                    f"request={holder.request_name} bucket={bucket} "
+                    f"hold_ms={hold_ms:.1f} reason=rpc_in_flight "
+                    f"culprit={self.culprit_for(holder)} "
+                    f"active={self._active_total} waiting={self._waiting} "
+                    f"waiting_by_bucket={self.format_waiting_by_bucket() or '-'} "
+                    f"sender_pending={sender_pending} ping_age_ms={ping_age:.0f} "
+                    f"pending_by_type={by_type}"
+                )
+            except Exception:
+                pass
         self._drain()
+        return True
 
     def snapshot(self):
         waiting_by_priority = {}
         waiting_by_bucket = {
             "critical": 0, "delete": 0, "urgent_send": 0, "send": 0, "heavy": 0,
-            "poll": 0, "notice": 0, "other": 0,
+            "resolve": 0, "notice": 0, "other": 0,
         }
         for priority, groups in self._queues.items():
             waiting_by_priority[_PRIORITY_LABELS[priority]] = sum(
@@ -1297,6 +1545,9 @@ class RpcGovernor:
             "enabled": self.enabled,
             "shadow": self.shadow,
             "total_limit": self.total_limit,
+            "critical_reserve": self.critical_reserve,
+            "resolve_timeout_seconds": self.resolve_timeout_seconds,
+            "watchdog_timeout_seconds": self.watchdog_timeout_seconds,
             "noncritical_limit": self.noncritical_limit,
             "active": self._active_total,
             "active_noncritical": self._active_noncritical,
