@@ -415,10 +415,13 @@ async def deliver_with_fresh_client(
         except (TypeError, ValueError):
             parsed_api_id = 0
     session = StringSession(session_string)
+    from modules.direct_ip_ws import DirectIPWebSocket
+
     client = (
-        SoroushClient(session, parsed_api_id, clean_api_hash)
+        SoroushClient(session, parsed_api_id, clean_api_hash,
+                      connection=DirectIPWebSocket)
         if parsed_api_id > 0 and clean_api_hash
-        else SoroushClient(session)
+        else SoroushClient(session, connection=DirectIPWebSocket)
     )
     await asyncio.wait_for(client.connect(), timeout=60.0)
     try:
