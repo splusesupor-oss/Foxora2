@@ -101,6 +101,10 @@ from handlers.private_handler import (
     try_handle_owner_report_decision,
     try_handle_private_start,
 )
+from handlers.owner_photo_test import (
+    handle as handle_owner_photo_test,
+    is_private_chat as is_photo_test_private_chat,
+)
 from modules.name_family import cancel_round as cancel_name_family_round
 from modules.broadcast_state import (
     BROADCAST_COMMAND_WORDS,
@@ -846,8 +850,36 @@ class SoroushAntiSpamBot:
         if os.getenv("BOT_INSTANCE", "").lower() == "foxora" and not os.getenv("SOROUSH_SESSION_STRING_FOXORA"):
             raise IdentityUnavailable(
                 "SOROUSH_SESSION_STRING_FOXORA is missing; refusing another instance's generic session")
-        api_id = os.getenv("API_ID") or self.config_manager.get("api_id")
-        api_hash = os.getenv("API_HASH") or self.config_manager.get("api_hash")
+        # APIهای کلاینت هم مثل نشست instance-scoped‌اند: اول
+        # ``API_ID_<INSTANCE>`` (override اختیاری طبق .env.example) و بعد
+        # config. متغیر عمومی ``API_ID``/``API_HASH`` عمداً نادیده گرفته
+        # می‌شود چون ممکن است متعلق به ربات دیگر (Foxora/B2) یا مقدارِ نمونهٔ
+        # مستندات باشد — دقیقاً همان قاعده‌ای که
+        # ``tools/login_primary_once.py`` هم دارد. این یعنی نشست و کلاینتِ
+        # Foxora2 هیچ‌وقت با اطلاعاتِ ربات دیگر ساخته نمی‌شود.
+        instance_key = (
+            os.getenv("BOT_INSTANCE", "") or "foxora2"
+        ).strip().upper() or "FOXORA2"
+        raw_api_id = (
+            os.getenv(f"API_ID_{instance_key}")
+            or self.config_manager.get("api_id")
+        )
+        raw_api_hash = (
+            os.getenv(f"API_HASH_{instance_key}")
+            or self.config_manager.get("api_hash")
+        )
+        # اعتبارسنجی قبل از تحویل به SPlusthon: مقدارِ خراب نباید باعثِ
+        # شکستِ اتصال شود؛ در این صورت پیش‌فرضهای داخلی SPlusthon استفاده
+        # می‌شود (همان‌طور که تست‌های ورود انتظار دارند).
+        parsed_api_id = 0
+        clean_api_hash = str(raw_api_hash or "").strip()
+        if raw_api_id and clean_api_hash:
+            try:
+                parsed_api_id = int(str(raw_api_id).strip())
+            except (TypeError, ValueError):
+                parsed_api_id = 0
+        if parsed_api_id <= 0:
+            clean_api_hash = ""
 
         if session_str:
             session = StringSession(session_str)
@@ -859,14 +891,22 @@ class SoroushAntiSpamBot:
         # FloodWaitError, and caches that wait per TL constructor id.  Zero
         # turns it into an immediate exception handled by our own backoff
         # layer (modules/rpc_resilience.py).
-        flood_threshold = self._rpc_policy().flood_sleep_threshold_s
+        # policy را بدونِ فراخوانیِ متد روی self باز می‌کنیم: تست‌های ورود
+        # (session-login) همین متد را با یک stubِ خالی صدا می‌زنند.
+        policy_getter = getattr(self, "_rpc_policy", None)
+        policy = (
+            policy_getter()
+            if callable(policy_getter)
+            else RpcPolicy.from_environment()
+        )
+        flood_threshold = policy.flood_sleep_threshold_s
         # اتصال مستقیم به IP سروش‌پلاس (SPLUS_DIRECT_IP) با حفظ کاملِ
         # SNI/گواهی/Host/Origin — جزئیات: modules/direct_ip_ws.py
         from modules.direct_ip_ws import DirectIPWebSocket
 
-        if api_id and api_hash:
+        if parsed_api_id and clean_api_hash:
             client = SoroushClient(
-                session, api_id, api_hash,
+                session, parsed_api_id, clean_api_hash,
                 flood_sleep_threshold=flood_threshold,
                 connection=DirectIPWebSocket,
             )
@@ -3330,6 +3370,23 @@ class SoroushAntiSpamBot:
                                 pass
             except Exception:
                 pass
+            # گاهی SPlusthon پیویِ مالک را is_private=False گزارش می‌کند.
+            # فقط اگر PeerUser صریحاً نشان دهد چت خصوصی است، تستِ عکس را
+            # پیش از گیتِ اشتراکِ گروه بررسی کن؛ گروه‌های غیرفعال همچنان
+            # بدون هیچ استثنایی در همان گیت متوقف می‌شوند.
+            if (not getattr(event, "is_private", False)
+                    and is_photo_test_private_chat(event)):
+                try:
+                    if await handle_owner_photo_test(self, event):
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as photo_test_error:
+                    self.logger.log_error(
+                        "OWNER PHOTO TEST PRIVATE ROUTE FAILED "
+                        f"chat_id={getattr(event, 'chat_id', None)} "
+                        f"error={photo_test_error!r}"
+                    )
             # گزارش موضوعی مالک: طبق درخواست، مشاهدهٔ غیرفعال و ارسال
             # خصوصی پیش از گیتِ اشتراک انجام می‌شود، حتی برای گروه غیرفعال.
             # این مسیر هرگز خودکار به گروه پیام/مجازات نمی‌دهد. دستورِ
@@ -3483,6 +3540,20 @@ class SoroushAntiSpamBot:
             except Exception as _user_id_error:
                 self.logger.log_error(f"USER ID HANDLER FAILED error={_user_id_error!r}")
                 return
+            # 🧪 دستورِ تشخیصی «ارسال عکس» فقط برای مالکِ سراسری. همین‌جا،
+            # پس از گیتِ گروه و قبل از مسیرهای خصوصی/گروهی مصرف می‌شود تا
+            # شکستِ آپلود به‌جای سکوت، به همان چت پاسخ داده شود.
+            try:
+                if await handle_owner_photo_test(self, event):
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception as photo_test_error:
+                self.logger.log_error(
+                    "OWNER PHOTO TEST HANDLER FAILED "
+                    f"chat_id={getattr(event, 'chat_id', None)} "
+                    f"error={photo_test_error!r}"
+                )
             # 🗣️ سخنگوی عمومی را قبل از طبقه‌بندی و صف‌های پیام کنترل کن.
             # فرمان‌های روشن/خاموش فقط مالک/ادمین ثبت‌شدهٔ همین گروه را می‌پذیرند؛
             # حالت خاموش هم گفت‌وگوی کوتاه را همین‌جا حذف می‌کند تا وارد صف نشود.

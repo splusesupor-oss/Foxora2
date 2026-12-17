@@ -50,6 +50,16 @@ cancel می‌کند. اجرای واقعی نشان داد:
 import asyncio
 import time
 
+# تشخیصِ خطای *دائم* نشست — بدونِ وابستگی به SPlusthon. اگر بازسازی با خطای
+# دائمِ احراز هویت تمام شود، ناظر دیگر تلاش نمی‌کند: خطا ثبت می‌شود
+# (``fatal_error``) تا حلقهٔ اصلی ربات یک‌بار و قطعی با کد ۴۳ خارج شود
+# نه اینکه حلقهٔ reconnect بی‌نهایت یا restart-loop در watchdog بسازد.
+from modules.soroush_health import (
+    FatalAuthError,
+    is_permanent_auth_error,
+    safe_error,
+)
+
 
 # ==========================================================================
 #  ابزار کوچک: شمارندهٔ رویداد در پنجرهٔ زمانی
@@ -1115,12 +1125,29 @@ class ConnectionSupervisor:
         self.rebuilds = 0
         self.last_reason = None
         self._rebuilding = False
+        # خطای *دائم* نشست (مثل AuthKeyUnregisteredError). فقط یک‌بار ثبت
+        # می‌شود و دیگر هیچ بازسازی‌ای انجام نمی‌شود؛ حلقهٔ اصلی ربات با
+        # همین مقدار می‌فهمد که باید یک‌بار قطعی خارج شود (کد ۴۳).
+        self.fatal_error = None
         # کارخانهٔ ساخت کلاینتِ کاملاً جدید. اگر تنظیم باشد، rebuild به‌جای
         # connect روی همان کلاینت، یک SoroushClient تازه (سشنِ تازه، sender
         # تازه، receive loop تازه) می‌سازد و client را عوض می‌کند.
         self.client_factory = client_factory
 
     # -- ورودی‌های رویداد ------------------------------------------------
+    def note_fatal_auth(self, error):
+        """ثبتِ خطای *دائم* نشست؛ True یعنی بازسازی دیگر فایده‌ای ندارد.
+
+        فقط اولین خطا ثبت می‌شود تا پیامِ خروجِ ربات ثابت بماند. پس از این
+        وضعیت، نه حلقهٔ ناظر و نه حلقهٔ اصلی ربات هیچ reconnect دیگری
+        نمی‌زنند؛ فقط خروجِ تمیز با کد ۴۳.
+        """
+        if error is None or not is_permanent_auth_error(error):
+            return False
+        if self.fatal_error is None:
+            self.fatal_error = error
+        return True
+
     def note_rpc_timeout(self, request=None):
         self.timeouts.record()
 
@@ -1308,7 +1335,23 @@ class ConnectionSupervisor:
 
             new_client = old_client
             if self.client_factory is not None:
-                new_client = await self.client_factory(old_client, reason)
+                try:
+                    new_client = await self.client_factory(old_client, reason)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    # خطای دائم نشست (نشستِ منقضی/باطل): ثبت و خروجِ قطعی.
+                    # ادامهٔ بازسازی فقط طوفانِ لاگ و حلقهٔ reconnect می‌سازد.
+                    if self.note_fatal_auth(error):
+                        self._log_error(
+                            "CONNECTION GUARD rebuild: permanent session "
+                            "failure, no further reconnects — "
+                            + safe_error(error)
+                        )
+                        if isinstance(error, FatalAuthError):
+                            raise
+                        raise FatalAuthError(safe_error(error)) from None
+                    raise
                 if new_client is None:
                     self._log_error(
                         "CONNECTION GUARD rebuild: client_factory returned None"
@@ -1343,10 +1386,17 @@ class ConnectionSupervisor:
             self._rebuilding = False
 
     async def run(self, sleep=None):
-        """حلقهٔ دائمی پایش. در `run()` ربات به‌صورت task اجرا می‌شود."""
+        """حلقهٔ دائمی پایش. در `run()` ربات به‌صورت task اجرا می‌شود.
+
+        اگر خطای *دائم* نشست ثبت شده باشد، حلقه برای همیشه می‌ایستد؛
+        reconnect با نشستِ باطل فقط طوفانِ لاگ و restart-loop می‌سازد.
+        """
         sleeper = sleep or asyncio.sleep
         while True:
             try:
+                if self.fatal_error is not None:
+                    await self._halt_for_fatal()
+                    return
                 await sleeper(self.check_interval)
                 reason = self.diagnose()
                 if reason:
@@ -1354,7 +1404,31 @@ class ConnectionSupervisor:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                if self.note_fatal_auth(error):
+                    await self._halt_for_fatal()
+                    return
                 self._log_error(f"CONNECTION GUARD supervisor error: {error!r}")
+
+    async def _halt_for_fatal(self):
+        """توقفِ قطعیِ ناظر پس از اعلامِ نشستِ باطل.
+
+        کلاینت (که دیگر قابلِ اعتماد نیست) قطع می‌شود تا حلقهٔ اصلی ربات از
+        ``run_until_disconnected`` بیدار شود، ``fatal_error`` را ببیند و با
+        کد ۴۳ خارج شود — بدونِ هیچ reconnect دیگری و بدونِ restart-loop.
+        """
+        self._log_error(
+            "CONNECTION GUARD FATAL SESSION recorded; supervisor stopped "
+            f"({safe_error(self.fatal_error)})"
+        )
+        disconnect = getattr(self.client, "disconnect", None)
+        if not callable(disconnect):
+            return
+        try:
+            await asyncio.wait_for(disconnect(), timeout=5.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     # -- لاگ ---------------------------------------------------------------
     def _log_info(self, message):
