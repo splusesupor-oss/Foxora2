@@ -31,11 +31,13 @@ import core.bot_working_split_ok as core  # noqa: E402
 import modules.connection_guard as connection_guard  # noqa: E402
 from modules.soroush_health import (  # noqa: E402
     FatalAuthError,
+    IdentityCheckUnavailable,
     IdentityUnavailable,
     ReceiveStatus,
     connect_identified,
     install_dispatch_observer,
     is_permanent_auth_error,
+    loop_problem,
     safe_error,
     self_id,
 )
@@ -218,6 +220,8 @@ def test_self_id_accepts_every_shape():
     assert self_id(None) is None
     assert self_id(77) == 77
     assert self_id(SimpleNamespace(id=42)) == 42
+    assert self_id({"id": 44}) == 44
+    assert self_id({"user_id": "45"}) == 45
     assert self_id(SimpleNamespace(user_id=43)) == 43
     assert self_id(SimpleNamespace(id=None)) is None
     assert self_id(SimpleNamespace(id="abc")) is None
@@ -352,6 +356,65 @@ def test_connect_identified_connect_transient_then_success():
     assert client.connects == 1
 
 
+def test_connect_identified_bounds_connect_and_cleans_partial_client():
+    class HangingConnect(FakeClient):
+        async def connect(self):
+            self.connects += 1
+            await asyncio.sleep(3600)
+
+    async def scenario():
+        client = HangingConnect(me=SimpleNamespace(id=1))
+        with pytest.raises(TimeoutError):
+            await connect_identified(
+                client, attempts=1, backoff=(0.0,), connect_timeout=0.02
+            )
+        return client
+
+    client = asyncio.run(scenario())
+    assert client.connects == 1
+    assert client.disconnects == 1
+
+
+def test_connect_identified_bounds_identity_rpc_and_cleans_client():
+    class HangingIdentity(FakeClient):
+        async def get_me(self):
+            self.get_me_calls += 1
+            await asyncio.sleep(3600)
+
+    async def scenario():
+        client = HangingIdentity()
+        with pytest.raises(IdentityCheckUnavailable):
+            await connect_identified(
+                client, attempts=1, backoff=(0.0,), identity_timeout=0.02
+            )
+        return client
+
+    client = asyncio.run(scenario())
+    assert client.get_me_calls == 1
+    assert client.disconnects == 1
+
+
+def test_connect_identified_rejects_dead_soroush_update_loop():
+    class Handle:
+        def __init__(self, finished):
+            self.finished = finished
+
+        def done(self):
+            return self.finished
+
+    async def scenario():
+        client = FakeClient(me=SimpleNamespace(id=8))
+        client._updates_handle = Handle(True)
+        client._keepalive_handle = Handle(False)
+        with pytest.raises(IdentityCheckUnavailable, match="update dispatch"):
+            await connect_identified(client, attempts=1, backoff=(0.0,))
+        return client
+
+    client = asyncio.run(scenario())
+    assert client.disconnects == 1
+    assert loop_problem(client) == "update dispatch loop not running"
+
+
 # ---------------------------------------------------------------------------
 #  ۶) install_dispatch_observer
 # ---------------------------------------------------------------------------
@@ -402,6 +465,26 @@ def test_dispatch_observer_does_not_swallow_original_errors():
     install_dispatch_observer(client, logger)
     with pytest.raises(ValueError):
         asyncio.run(client._dispatch_update(object()))
+
+
+def test_dispatch_observer_records_and_marks_permanent_auth_failure():
+    class Unauthorized:
+        async def _dispatch_update(self, update):
+            raise AuthKeyUnregisteredError("not registered")
+
+    client = Unauthorized()
+    observer = install_dispatch_observer(client, RecordingLogger())
+    with pytest.raises(AuthKeyUnregisteredError):
+        asyncio.run(client._dispatch_update(object()))
+
+    assert client._foxora_dispatch_failures == 1
+    assert observer.failures == 1
+    assert is_permanent_auth_error(client._foxora_dispatch_auth_error)
+
+    supervisor = connection_guard.ConnectionSupervisor(client)
+    with pytest.raises(FatalAuthError):
+        supervisor.diagnose()
+    assert supervisor.fatal_error is not None
 
 
 # ---------------------------------------------------------------------------

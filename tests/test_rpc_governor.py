@@ -5,9 +5,12 @@ from types import SimpleNamespace
 from modules.outgoing_sender import (
     _CHAT_GATES,
     _wrap_call_with_gate,
+    DISPATCH_ACTIVE_VAR,
+    install_event_wrapper,
     install as install_outgoing_sender,
 )
 from modules.outgoing_profiler import _log_rpc_budget
+from modules import connection_guard
 from modules.rpc_governor import (
     P0_CRITICAL,
     P1_DELETE,
@@ -823,3 +826,131 @@ def test_p1_not_blocked_by_heavy_occupying_noncritical():
     assert send_blocked
     assert after["active"] == 0
 
+
+
+def test_reconnect_reuses_sender_and_rebinds_queued_event_to_new_client():
+    class Client:
+        def __init__(self, label):
+            self.label = label
+            self._sender = object()
+            self.sent = []
+
+        async def _call(self, sender, request, ordered=False,
+                        flood_sleep_threshold=None):
+            return request
+
+        async def send_message(self, chat_id, text):
+            self.sent.append((chat_id, text))
+            return self.label
+
+    class Event:
+        def __init__(self, client, chat_id):
+            self._client = client
+            self.chat_id = chat_id
+
+        async def reply(self, text):
+            return await self._client.send_message(self.chat_id, text)
+
+    async def scenario():
+        bot = SimpleNamespace(logger=None)
+        old_client = Client("old")
+        sender = install_outgoing_sender(old_client, bot, None)
+        sender.normal_concurrency = 1
+
+        blocker_started = asyncio.Event()
+        unblock = asyncio.Event()
+
+        async def blocker():
+            blocker_started.set()
+            await unblock.wait()
+
+        chat_id = 918273
+        assert sender.enqueue(chat_id, blocker, priority=1)
+        await asyncio.wait_for(blocker_started.wait(), timeout=0.2)
+
+        event = Event(old_client, chat_id)
+        assert install_event_wrapper(event, sender)
+        token = DISPATCH_ACTIVE_VAR.set(1)
+        try:
+            assert await event.reply("queued-before-reconnect") is None
+        finally:
+            DISPATCH_ACTIVE_VAR.reset(token)
+
+        new_client = Client("new")
+        reused = install_outgoing_sender(
+            new_client, bot, None, reuse_existing=True
+        )
+        queue = sender._queue_for(chat_id, priority=1)
+        unblock.set()
+        await asyncio.wait_for(queue.join(), timeout=1.0)
+        sent_by = list(new_client.sent), list(old_client.sent)
+        event_client = event._client
+        await sender.close()
+        return sender, reused, bot.outgoing_sender, event_client, new_client, sent_by
+
+    sender, reused, bot_sender, event_client, new_client, sent_by = asyncio.run(
+        scenario()
+    )
+    assert reused is sender
+    assert bot_sender is sender
+    assert sender.client is new_client
+    assert event_client is new_client
+    assert sent_by == ([(918273, "queued-before-reconnect")], [])
+
+
+def test_supervisor_rebuild_sends_on_replacement_client():
+    class Client:
+        def __init__(self, label):
+            self.label = label
+            self._sender = object()
+            self.connected = True
+            self.sent = []
+
+        def is_connected(self):
+            return self.connected
+
+        async def disconnect(self):
+            self.connected = False
+
+        async def get_me(self):
+            return {"id": 1234}
+
+        async def _call(self, sender, request, ordered=False,
+                        flood_sleep_threshold=None):
+            return request
+
+        async def send_message(self, chat_id, text):
+            self.sent.append((chat_id, text))
+            return self.label
+
+    async def scenario():
+        bot = SimpleNamespace(logger=None)
+        old_client = Client("old")
+        sender = install_outgoing_sender(old_client, bot, None)
+        new_client = Client("replacement")
+
+        async def factory(_old, _reason):
+            install_outgoing_sender(
+                new_client, bot, None, reuse_existing=True
+            )
+            return new_client
+
+        supervisor = connection_guard.ConnectionSupervisor(
+            old_client, client_factory=factory
+        )
+        rebuilt = await supervisor.rebuild("test-reconnect-send")
+        assert rebuilt is True
+        assert supervisor.client is new_client
+        assert supervisor.tracker.last_data_ts is None  # no frame was received
+        assert not old_client.connected
+        assert sender.client is new_client
+
+        assert sender.enqueue_send(77, "sent-after-reconnect", priority=1)
+        queue = sender._queue_for(77, priority=1)
+        await asyncio.wait_for(queue.join(), timeout=1.0)
+        await sender.close()
+        return new_client.sent, old_client.sent
+
+    new_sent, old_sent = asyncio.run(scenario())
+    assert new_sent == [(77, "sent-after-reconnect")]
+    assert old_sent == []

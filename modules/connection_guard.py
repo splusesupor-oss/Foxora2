@@ -127,7 +127,10 @@ class StaleSessionTracker:
         self.last_data_ts = time.monotonic()
 
     def reset(self):
+        """Clear the stale window and forget liveness from the retired client."""
         self.window.clear()
+        self.last_at = None
+        self.last_data_ts = None
 
 
 def install_stale_session_filter(state_class, tracker, logger=None):
@@ -1112,6 +1115,9 @@ class ConnectionSupervisor:
         window=120.0,
         receive_dead_threshold=180.0,
         client_factory=None,
+        disconnect_timeout=15.0,
+        connect_timeout=25.0,
+        client_factory_timeout=150.0,
     ):
         self.client = client
         self.logger = logger
@@ -1120,11 +1126,16 @@ class ConnectionSupervisor:
         self.timeout_threshold = timeout_threshold
         self.check_interval = check_interval
         self.receive_dead_threshold = receive_dead_threshold
+        self.disconnect_timeout = max(0.1, float(disconnect_timeout))
+        self.connect_timeout = max(0.1, float(connect_timeout))
+        self.client_factory_timeout = max(0.1, float(client_factory_timeout))
+        self._liveness_started_at = None
         self.timeouts = EventWindow(window)
         self.send_stalls = EventWindow(window)
         self.rebuilds = 0
         self.last_reason = None
         self._rebuilding = False
+        self._run_task = None
         # خطای *دائم* نشست (مثل AuthKeyUnregisteredError). فقط یک‌بار ثبت
         # می‌شود و دیگر هیچ بازسازی‌ای انجام نمی‌شود؛ حلقهٔ اصلی ربات با
         # همین مقدار می‌فهمد که باید یک‌بار قطعی خارج شود (کد ۴۳).
@@ -1163,6 +1174,24 @@ class ConnectionSupervisor:
     # -- تصمیم -----------------------------------------------------------
     def diagnose(self):
         """اگر بازسازی لازم است، دلیلش را برمی‌گرداند؛ وگرنه None."""
+        from modules.soroush_health import (
+            FatalAuthError,
+            is_permanent_auth_error,
+            loop_problem,
+            safe_error,
+        )
+        update_errors = (
+            getattr(self.client, "_updates_error", None),
+            getattr(self.client, "_foxora_dispatch_auth_error", None),
+        )
+        permanent_error = next(
+            (error for error in update_errors if is_permanent_auth_error(error)),
+            None,
+        )
+        if permanent_error is not None:
+            self.note_fatal_auth(permanent_error)
+            raise FatalAuthError(safe_error(permanent_error)) from None
+
         stale = self.tracker.recent()
         if stale >= self.stale_threshold:
             return f"stale-session frames={stale} in window"
@@ -1172,8 +1201,16 @@ class ConnectionSupervisor:
             return f"rpc timeouts={timeouts} in window"
 
         is_connected = getattr(self.client, "is_connected", None)
-        if callable(is_connected) and not is_connected():
+        connected = not callable(is_connected) or bool(is_connected())
+        if not connected:
             return "client reported not connected"
+        if self._liveness_started_at is None:
+            self._liveness_started_at = time.monotonic()
+        sender = getattr(self.client, "_sender", None)
+        if not getattr(sender, "_reconnecting", False):
+            problem = loop_problem(self.client)
+            if problem:
+                return problem
 
         # مرگِ بی‌صدای حلقه‌ی دریافت: هندلِ `_recv_loop` تمام شده ولی سِندر
         # هنوز خودش را متصل می‌داند و reconnectی در جریان نیست. این یعنی
@@ -1198,10 +1235,12 @@ class ConnectionSupervisor:
         # همین «زنده بودنِ ترافیک دریافتی» است.
         if self.tracker is not None:
             last = self.tracker.last_data_ts
+            if last is None:
+                last = self._liveness_started_at
             if last is not None:
                 idle = time.monotonic() - last
                 if idle > self.receive_dead_threshold:
-                    return f"no data received for {idle:.0f}s"
+                    return f"no data received since connect for {idle:.0f}s"
 
         # گیر کردنِ مسیر ارسال (send-side stall): اگر send_bytes/drain
         # تایم‌اوت خورده باشد، جهتِ خروجی خراب است حتی اگر Receive زنده باشد.
@@ -1243,26 +1282,42 @@ class ConnectionSupervisor:
     async def verify(self):
         """بررسی می‌کند اتصال واقعاً سالم است یا نه.
 
-        سه شرط: کلاینت connected باشد، یک RPC آزمایشی جواب بدهد، و حلقهٔ
-        دریافت (receive loop) دوباره فعال باشد. True یعنی آمادهٔ دریافت.
+        هویت و حلقه‌های دریافت/ارسال باید سالم باشند و RPC هویتی پاسخ دهد.
+        True به‌تنهایی دریافت پیام را اثبات نمی‌کند؛ قاب‌های ورودی جداگانه
+        رصد می‌شوند و پس از rebuild وضعیت تا اولین قاب «awaiting» می‌ماند.
         """
         is_connected = getattr(self.client, "is_connected", None)
         if callable(is_connected) and not is_connected():
             self._log_error("CONNECTION GUARD verify: client not connected")
             return False
 
-        # ۱) RPC آزمایشی: چند درخواست ساده که پاسخ کوتاه می‌دهد.
-        # اگر کلاینت `get_me` نداشته باشد (مثل کلاینت قلابیِ تست‌ها)، از
-        # این مرحله رد می‌شویم؛ روی کلاینت واقعی SPlusthon موجود است.
+        # ۱) RPC آزمایشی: پاسخ معتبرِ حساب، نه صرفاً موفق شدنِ فراخوانی.
+        # SPlusthon روی Unauthorized ممکن است None برگرداند؛ identity helper
+        # آن را موفقیت تلقی نمی‌کند و timeout/404 موقت را از auth rejection
+        # جدا می‌سازد.
         get_me = getattr(self.client, "get_me", None)
         if callable(get_me):
+            from modules.soroush_health import (
+                FatalAuthError,
+                identify_self,
+                is_permanent_auth_error,
+                safe_error,
+            )
             try:
-                await asyncio.wait_for(get_me(), timeout=15.0)
+                checked = getattr(self.client, "_foxora_identity_checked_at", 0.0)
+                if time.monotonic() - checked > 5.0:
+                    await identify_self(self.client, timeout=15.0)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                if is_permanent_auth_error(error):
+                    self.note_fatal_auth(error)
+                    if isinstance(error, FatalAuthError):
+                        raise
+                    raise FatalAuthError(safe_error(error)) from None
                 self._log_error(
-                    f"CONNECTION GUARD verify: test RPC failed ({error!r})"
+                    "CONNECTION GUARD verify: identity failed category="
+                    + safe_error(error)
                 )
                 return False
 
@@ -1294,7 +1349,15 @@ class ConnectionSupervisor:
                     )
                     return False
 
-        self._log_info("CONNECTION GUARD verify: OK")
+        from modules.soroush_health import loop_problem
+        problem = loop_problem(self.client)
+        if problem:
+            self._log_error("CONNECTION GUARD verify: " + problem)
+            return False
+
+        self._log_info(
+            "CONNECTION GUARD verify: OK identity=checked updates=running"
+        )
         return True
 
     async def rebuild(self, reason):
@@ -1325,18 +1388,26 @@ class ConnectionSupervisor:
             # همیشه کلاینت کهنه را کامل می‌بندیم تا WebSocket/Sender/Receive
             # Loop/Taskهای قدیمی متوقف شوند و Sessionِ خراب دوباره استفاده نشود.
             try:
-                await old_client.disconnect()
+                disconnect = getattr(old_client, "disconnect", None)
+                if callable(disconnect):
+                    await asyncio.wait_for(
+                        disconnect(), timeout=self.disconnect_timeout
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 self._log_error(
-                    f"CONNECTION GUARD old client disconnect failed: {error!r}"
+                    "CONNECTION GUARD old client disconnect failed: "
+                    + safe_error(error)
                 )
 
             new_client = old_client
             if self.client_factory is not None:
                 try:
-                    new_client = await self.client_factory(old_client, reason)
+                    new_client = await asyncio.wait_for(
+                        self.client_factory(old_client, reason),
+                        timeout=self.client_factory_timeout,
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
@@ -1361,7 +1432,9 @@ class ConnectionSupervisor:
             else:
                 # بدون factory (مثلاً در تست): روی همان کلاینت disconnect+connect
                 try:
-                    await old_client.connect()
+                    await asyncio.wait_for(
+                        old_client.connect(), timeout=self.connect_timeout
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
@@ -1377,37 +1450,50 @@ class ConnectionSupervisor:
                 return False
 
             self.tracker.reset()
-            self.tracker.note_received()
+            # A successful RPC/loop check is not proof of inbound frames.
+            # Start a fresh grace window; only the decrypt hook may mark data.
+            self._liveness_started_at = time.monotonic()
             self.timeouts.clear()
             self.rebuilds += 1
-            self._log_info("CONNECTION GUARD rebuild complete")
+            self._log_info(
+                "CONNECTION GUARD rebuild complete receive=awaiting_frame"
+            )
             return True
         finally:
             self._rebuilding = False
 
     async def run(self, sleep=None):
-        """حلقهٔ دائمی پایش. در `run()` ربات به‌صورت task اجرا می‌شود.
-
-        اگر خطای *دائم* نشست ثبت شده باشد، حلقه برای همیشه می‌ایستد؛
-        reconnect با نشستِ باطل فقط طوفانِ لاگ و restart-loop می‌سازد.
-        """
+        """Single-owner health loop; duplicate starts are ignored safely."""
+        current = asyncio.current_task()
+        owner = getattr(self, "_run_task", None)
+        if owner is not None and not owner.done() and owner is not current:
+            self._log_info("CONNECTION GUARD supervisor already running; duplicate ignored")
+            return
+        self._run_task = current
         sleeper = sleep or asyncio.sleep
-        while True:
-            try:
-                if self.fatal_error is not None:
-                    await self._halt_for_fatal()
-                    return
-                await sleeper(self.check_interval)
-                reason = self.diagnose()
-                if reason:
-                    await self.rebuild(reason)
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                if self.note_fatal_auth(error):
-                    await self._halt_for_fatal()
-                    return
-                self._log_error(f"CONNECTION GUARD supervisor error: {error!r}")
+        try:
+            while True:
+                try:
+                    if self.fatal_error is not None:
+                        await self._halt_for_fatal()
+                        return
+                    await sleeper(self.check_interval)
+                    reason = self.diagnose()
+                    if reason:
+                        await self.rebuild(reason)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    if self.note_fatal_auth(error):
+                        await self._halt_for_fatal()
+                        return
+                    self._log_error(
+                        "CONNECTION GUARD supervisor error category="
+                        + safe_error(error)
+                    )
+        finally:
+            if getattr(self, "_run_task", None) is current:
+                self._run_task = None
 
     async def _halt_for_fatal(self):
         """توقفِ قطعیِ ناظر پس از اعلامِ نشستِ باطل.

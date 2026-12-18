@@ -736,6 +736,14 @@ def test_note_received_tracks_liveness():
           f"-> {supervisor.diagnose()}")
 
 
+def test_tracker_reset_does_not_fake_receive_after_rebuild():
+    tracker = connection_guard.StaleSessionTracker()
+    tracker.note_received()
+    tracker.reset()
+    check("reset لایو-نس کلاینت قدیمی را پاک می‌کند",
+          tracker.last_data_ts is None and tracker.last_at is None)
+
+
 def test_supervisor_detects_silent_death():
     """اگر مدت طولانی هیچ قابی نرسیده باشد، ناظر باید بازسازی کند."""
     tracker = connection_guard.StaleSessionTracker()
@@ -771,6 +779,83 @@ def test_supervisor_no_false_positive_while_reconnecting():
     supervisor = connection_guard.ConnectionSupervisor(client)
     check("هنگام reconnect، تشخیصِ خطا نمی‌دهد", supervisor.diagnose() is None,
           f"-> {supervisor.diagnose()}")
+
+
+def test_supervisor_detects_dead_soroush_update_loop():
+    """Taskهای خود SPlusthon هم باید سالم باشند، نه فقط sender loopها."""
+    client = FakeClient()
+    client.connected = True
+    client._updates_handle = _DoneHandle()
+    client._keepalive_handle = _PendingHandle()
+    supervisor = connection_guard.ConnectionSupervisor(client)
+    reason = supervisor.diagnose()
+    check("مرگِ update dispatch loop تشخیص داده می‌شود",
+          reason is not None and "update dispatch loop" in reason,
+          f"-> {reason}")
+
+
+def test_supervisor_detects_silence_before_first_inbound_frame():
+    """اگر هیچ قاب اولیه‌ای نیاید هم سکوتِ طولانی نباید آنلاین تلقی شود."""
+    client = FakeClient()
+    client.connected = True
+    supervisor = connection_guard.ConnectionSupervisor(
+        client, receive_dead_threshold=0.01
+    )
+    supervisor.diagnose()  # شروع پنجرهٔ liveness برای این اتصال
+    time.sleep(0.02)
+    reason = supervisor.diagnose()
+    check("سکوت از ابتدای اتصال تشخیص داده می‌شود",
+          reason is not None and "no data received since connect" in reason,
+          f"-> {reason}")
+
+
+def test_supervisor_run_ignores_duplicate_starts():
+    """فقط یک Task مجاز به مالکیت حلقهٔ supervisor است."""
+    async def scenario():
+        supervisor = connection_guard.ConnectionSupervisor(FakeClient())
+        entered = asyncio.Event()
+        hold = asyncio.Event()
+
+        async def blocked_sleep(_interval):
+            entered.set()
+            await hold.wait()
+
+        first = asyncio.create_task(supervisor.run(sleep=blocked_sleep))
+        await asyncio.wait_for(entered.wait(), timeout=0.2)
+        second = asyncio.create_task(supervisor.run(sleep=blocked_sleep))
+        await asyncio.wait_for(second, timeout=0.2)
+        only_one = not first.done() and supervisor._run_task is first
+        first.cancel()
+        try:
+            await first
+        except asyncio.CancelledError:
+            pass
+        return only_one, supervisor._run_task
+
+    only_one, owner_after_exit = asyncio.run(scenario())
+    check("شروع دوم ناظر فوراً نادیده گرفته شد", only_one)
+    check("مالکیت پس از توقف پاک شد", owner_after_exit is None)
+
+
+def test_supervisor_bounds_client_factory_timeout():
+    async def scenario():
+        client = FakeClient()
+
+        async def hanging_factory(_old, _reason):
+            await asyncio.sleep(3600)
+
+        supervisor = connection_guard.ConnectionSupervisor(
+            client, client_factory=hanging_factory, client_factory_timeout=0.02
+        )
+        try:
+            await asyncio.wait_for(supervisor.rebuild("factory-timeout"), 0.2)
+        except TimeoutError:
+            return supervisor
+        raise AssertionError("client factory exceeded its deadline")
+
+    supervisor = asyncio.run(scenario())
+    check("timeout کارخانه منتشر شد اما supervisor آزاد است",
+          supervisor._rebuilding is False and supervisor.fatal_error is None)
 
 
 # ===========================================================================

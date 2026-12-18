@@ -39,9 +39,12 @@ from typing import Any, Optional
 
 __all__ = [
     "FatalAuthError",
+    "IdentityCheckUnavailable",
     "IdentityUnavailable",
     "ReceiveStatus",
     "connect_identified",
+    "identify_self",
+    "loop_problem",
     "install_dispatch_observer",
     "is_permanent_auth_error",
     "safe_error",
@@ -103,6 +106,14 @@ class IdentityUnavailable(FatalAuthError):
     """
 
 
+class IdentityCheckUnavailable(ConnectionError):
+    """هویت در یک probe موقت تأیید نشد؛ به‌تنهایی ابطال نشست نیست.
+
+    RPC timeout/404/پاسخ ناقص نباید به خطای قطعی نشست تبدیل شود. ناظر باید
+    probe را ناموفق بداند و مسیرِ recovery محدود را اجرا کند.
+    """
+
+
 def is_permanent_auth_error(error: Any) -> bool:
     """آیا این خطا یعنی نشست برای *همیشه* باطل است (نه مشکلِ شبکه)؟
 
@@ -159,7 +170,11 @@ def self_id(me: Any) -> Optional[int]:
     if isinstance(me, int):
         return me if me > 0 else None
     for attr in ("id", "user_id", "self_id"):
-        value = getattr(me, attr, None)
+        value = (
+            me.get(attr)
+            if isinstance(me, dict)
+            else getattr(me, attr, None)
+        )
         if isinstance(value, bool) or value is None:
             continue
         try:
@@ -256,31 +271,136 @@ def _remember_self_id(client: Any, uid: int) -> None:
         pass
 
 
+def loop_problem(client: Any) -> Optional[str]:
+    """Return a failed SPlusthon service-loop name, if exposed by the client.
+
+    A connected WebSocket is not sufficient: the update dispatcher and
+    keepalive loops are separate tasks in the pinned SPlusthon release. Small
+    fake clients intentionally omit these attributes and are not rejected.
+    """
+    for attr, label in (
+        ("_updates_handle", "update dispatch loop"),
+        ("_keepalive_handle", "keepalive loop"),
+    ):
+        try:
+            if not hasattr(client, attr):
+                continue
+            handle = getattr(client, attr, None)
+            if handle is None:
+                return label + " not running"
+            done = getattr(handle, "done", None)
+            if callable(done) and done():
+                return label + " not running"
+        except Exception:
+            return label + " status unavailable"
+    return None
+
+
+async def _disconnect_after_connect_failure(client: Any) -> None:
+    """Best-effort bounded cleanup before retrying a partially failed connect."""
+    disconnect = getattr(client, "disconnect", None)
+    if not callable(disconnect):
+        return
+    try:
+        result = disconnect()
+        if hasattr(result, "__await__"):
+            await asyncio.wait_for(result, timeout=5.0)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # The original connect error is more useful; the next bounded attempt
+        # will start with a new transport state if the library allows it.
+        return
+
+
+async def identify_self(client: Any, timeout: float = 15.0) -> Any:
+    """Require a real self identity; keep transient RPC failures recoverable.
+
+    SPlusthon's ``get_me`` returns ``None`` on its explicit Unauthorized
+    response. A 404/missing self peer is different: use a read-only GetState
+    request to determine whether auth is rejected or only identity lookup is
+    unavailable. No session is changed or regenerated here.
+    """
+    if client is None:
+        raise IdentityUnavailable("client is missing; refusing to guess identity")
+    get_me = getattr(client, "get_me", None)
+    if not callable(get_me):
+        raise IdentityCheckUnavailable("get_me is unavailable")
+
+    identity_error = None
+    try:
+        me = await asyncio.wait_for(get_me(), timeout=max(0.01, float(timeout)))
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        if is_permanent_auth_error(error):
+            raise FatalAuthError(safe_error(error)) from None
+        is_not_found = (
+            getattr(error, "code", None) == 404
+            or type(error).__name__ == "NotFoundError"
+        )
+        if not is_not_found:
+            raise IdentityCheckUnavailable(
+                "get_me unavailable: " + safe_error(error)
+            ) from None
+        identity_error = error
+    else:
+        # The pinned SPlusthon implementation catches UnauthorizedError and
+        # returns None, which is an explicit auth rejection, not a good probe.
+        if me is None:
+            raise FatalAuthError(
+                "session is not authorized (get_me returned no identity); "
+                "run tools/login_primary_once.py"
+            )
+        if self_id(me) is not None:
+            return me
+        raise IdentityUnavailable(
+            "connected, but the account identity (id) is unavailable"
+        )
+
+    # A 404 self-peer response is not proof that the session was revoked.
+    # Probe authorization without writing session/entity state.
+    try:
+        from splusthon.tl.functions.updates import GetStateRequest
+        await asyncio.wait_for(
+            client(GetStateRequest()), timeout=max(0.01, float(timeout))
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        if is_permanent_auth_error(error):
+            raise FatalAuthError(safe_error(error)) from None
+        raise IdentityCheckUnavailable(
+            "self identity unavailable; auth unconfirmed: " + safe_error(error)
+        ) from None
+
+    detail = safe_error(identity_error) if identity_error is not None else "unknown"
+    raise IdentityCheckUnavailable(
+        "authorization probe accepted; self identity unavailable: " + detail
+    )
+
+
 async def connect_identified(
     client: Any,
     *,
     attempts: int = 3,
     backoff: tuple = (0.0, 0.5, 1.5),
     logger: Any = None,
+    connect_timeout: float = 25.0,
+    identity_timeout: float = 15.0,
 ) -> Any:
-    """اتصال به سروش و تأییدِ *هویت* قبل از اعتماد به نشست.
+    """اتصالِ محدود و تأییدِ هویت قبل از اعتماد به سشن.
 
-    ترتیب کار:
-
-    1. ``connect()`` — با تلاشِ محدود؛ خطای دائم → ``FatalAuthError``.
-    2. ``get_me()`` — با تلاشِ محدود؛ ``None`` یعنی نشست مجوز ندارد →
-       ``FatalAuthError`` (دائم؛ reconnect کمکی نمی‌کند).
-    3. نبودِ شناسهٔ حساب → ``IdentityUnavailable`` (هرگز با نشستِ دیگری
-       جبران نمی‌شود).
-
-    خطاهای *موقت* (شبکه/timeout) همان‌طور که هستند بالا می‌آیند تا
-    supervisor تصمیم به بازسازی بگیرد؛ این تابع هیچ‌وقت خودش حلقهٔ
-    اتصالِ بی‌نهایت نمی‌سازد.
+    هم مرحلهٔ WebSocket connect و هم RPC تشخیص هویت timeout مستقل دارند.
+    شکستِ موقت محدود retry می‌شود؛ هیچ RPC یا connect نامحدود معلق نمی‌ماند.
+    خطای صریح auth یا هویتِ تنظیم‌نشده هرگز با نشست دیگری جایگزین نمی‌شود.
     """
     if client is None:
         raise IdentityUnavailable("client is missing; refusing to guess identity")
 
     tries = max(1, int(attempts))
+    connect_timeout = max(0.01, float(connect_timeout))
+    identity_timeout = max(0.01, float(identity_timeout))
     log = getattr(logger, "log_info", None)
 
     # --- 1) connect -------------------------------------------------------
@@ -289,54 +409,64 @@ async def connect_identified(
         if attempt:
             await asyncio.sleep(_backoff_for(backoff, attempt))
         try:
-            # connect() روی کلاینتِ وصل SPlusthon بی‌اثر است (idempotent).
-            await client.connect()
+            # A timed-out/failed connect may have started a partial transport;
+            # every retry first bounds its cleanup to avoid duplicate loops.
+            await asyncio.wait_for(client.connect(), timeout=connect_timeout)
             connect_error = None
             break
         except asyncio.CancelledError:
             raise
         except Exception as error:
             if is_permanent_auth_error(error):
+                await _disconnect_after_connect_failure(client)
+                if isinstance(error, FatalAuthError):
+                    raise
                 raise FatalAuthError(safe_error(error)) from None
             connect_error = error
+            await _disconnect_after_connect_failure(client)
     if connect_error is not None:
-        raise connect_error  # موقت؛ بیرونِ همین تابع تصمیم می‌گیرد
+        raise connect_error
 
-    # --- 2) get_me (تأییدِ هویت) -----------------------------------------
+    # --- 2) identify self / verify update-side loops ----------------------
     me_error: Optional[BaseException] = None
     for attempt in range(tries):
         if attempt:
             await asyncio.sleep(_backoff_for(backoff, attempt))
         try:
-            me = await client.get_me()
+            me = await identify_self(client, timeout=identity_timeout)
+            uid = self_id(me)
+            if uid is None:
+                raise IdentityUnavailable(
+                    "connected, but the account identity (id) is unavailable"
+                )
+            problem = loop_problem(client)
+            if problem:
+                raise IdentityCheckUnavailable(problem)
+            _remember_self_id(client, uid)
+            try:
+                client._foxora_identity_checked_at = time.monotonic()
+            except Exception:
+                pass
+            if callable(log):
+                try:
+                    log(f"SPLUS IDENTITY VERIFIED id={uid}")
+                except Exception:
+                    pass
+            return me
         except asyncio.CancelledError:
             raise
         except Exception as error:
             if is_permanent_auth_error(error):
+                await _disconnect_after_connect_failure(client)
+                if isinstance(error, FatalAuthError):
+                    raise
                 raise FatalAuthError(safe_error(error)) from None
             me_error = error
-            continue
-        if me is None:
-            # SPlusthon فقط وقتی Unauthorized باشد None برمی‌گرداند:
-            # نشستِ منقضی/باطل است و هیچ reconnectی زنده‌اش نمی‌کند.
-            raise FatalAuthError(
-                "session is not authorized (get_me returned no identity); "
-                "run tools/login_primary_once.py"
-            )
-        uid = self_id(me)
-        if uid is None:
-            raise IdentityUnavailable(
-                "connected, but the account identity (id) is unavailable"
-            )
-        _remember_self_id(client, uid)
-        if callable(log):
-            try:
-                log(f"SPLUS IDENTITY VERIFIED id={uid}")
-            except Exception:
-                pass
-        return me
 
-    raise me_error if me_error is not None else RuntimeError("get_me failed")
+    if me_error is not None:
+        await _disconnect_after_connect_failure(client)
+        raise me_error
+    raise IdentityCheckUnavailable("no identity attempts configured")
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +479,7 @@ class _DispatchObserver:
         self.logger = logger
         self.log_every = max(0, int(log_every))
         self.count = 0
+        self.failures = 0
         self.first_label = None
         self.first_at: Optional[float] = None
         self.last_at: Optional[float] = None
@@ -376,6 +507,20 @@ class _DispatchObserver:
         except Exception:
             pass
 
+    def note_failure(self, error: BaseException) -> None:
+        """Report only a bounded, redacted summary of pre-handler failures."""
+        try:
+            self.failures += 1
+            if self.failures <= 3 or self.failures % 100 == 0:
+                log = getattr(self.logger, "log_error", None)
+                if callable(log):
+                    log(
+                        "SPLUS DISPATCH FAILED "
+                        f"count={self.failures} category={safe_error(error)}"
+                    )
+        except Exception:
+            pass
+
 
 def install_dispatch_observer(
     client: Any, logger: Any = None, *, log_every: int = 500
@@ -398,6 +543,29 @@ def install_dispatch_observer(
     observer = _DispatchObserver(logger, log_every=log_every)
     installed = False
 
+    try:
+        client._foxora_dispatch_failures = 0
+    except Exception:
+        pass
+
+    def record_failure(error: BaseException) -> None:
+        try:
+            client._foxora_dispatch_failures = (
+                int(getattr(client, "_foxora_dispatch_failures", 0)) + 1
+            )
+        except Exception:
+            pass
+        observer.note_failure(error)
+        if is_permanent_auth_error(error):
+            try:
+                # Keep only a sanitized marker; the raw exception can contain
+                # request/entity data and is not needed by the supervisor.
+                client._foxora_dispatch_auth_error = FatalAuthError(
+                    safe_error(error)
+                )
+            except Exception:
+                pass
+
     for name in ("_dispatch_update", "_dispatch_event"):
         original = getattr(client, name, None)
         if original is None or not callable(original):
@@ -414,7 +582,13 @@ def install_dispatch_observer(
                     observer.note(label)
                 except Exception:
                     pass
-                return await _fn(*args, **kwargs)
+                try:
+                    return await _fn(*args, **kwargs)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    record_failure(error)
+                    raise
 
             wrapped = async_wrapper
         else:
@@ -425,7 +599,11 @@ def install_dispatch_observer(
                     observer.note(label)
                 except Exception:
                     pass
-                return _fn(*args, **kwargs)
+                try:
+                    return _fn(*args, **kwargs)
+                except Exception as error:
+                    record_failure(error)
+                    raise
 
             wrapped = sync_wrapper
 
